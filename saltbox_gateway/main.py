@@ -15,7 +15,7 @@ from saltbox_gateway.routers.proxy_router import router as proxy_router
 from saltbox_gateway.routers.static_proxy_router import router as static_proxy_router
 from saltbox_gateway.routers.user_settings_router import router as settings_router
 from saltbox_gateway.services.health_checker import get_health_checker_service
-from saltbox_gateway.tmp_ws_proxy.router import ws_core_jobs_router, ws_core_tasks_router
+from saltbox_gateway.tmp_ws_proxy.router import ws_core_jobs_router, ws_core_policies_router, ws_core_tasks_router
 from saltbox_gateway.utils.redis_cache import CustomRedisCache
 from saltbox_gateway.utils.redis_config import close_redis_pool, get_redis_connection
 from saltbox_sdk.exceptions import SaltBoxBaseException
@@ -117,3 +117,4 @@ app.include_router(proxy_router, include_in_schema=False)
 app.include_router(static_proxy_router, include_in_schema=False)
 app.include_router(ws_core_jobs_router, include_in_schema=False)
 app.include_router(ws_core_tasks_router, include_in_schema=False)
+app.include_router(ws_core_policies_router, include_in_schema=False)

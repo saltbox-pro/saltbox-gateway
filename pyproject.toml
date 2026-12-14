@@ -17,7 +17,7 @@ dependencies = [
   # Dependencies from Salt.Box Team server.
   # - Prefer tag or commit hash over branch to specify version.
   # - Prefer long hash over short hash for pip efficiency.
-  "saltbox-sdk[mongo,redis,event-bus] @ git+https://dev.saltbox.pro/saltbox/saltbox-sdk/@9273c012bdc42dfd511c091c6c43cbefdb35d568",
+  "saltbox-sdk[mongo,redis,event-bus] @ git+https://dev.saltbox.pro/saltbox/saltbox-sdk/@c6531a09030f90dd06e9b3376e6cf0178295fc65",
 ]
 
 [project.urls]
@@ -145,6 +145,7 @@ version = { attr = "saltbox_gateway.__version__" }
 fallback_version = "0.0.0"
 
 [tool.ty.environment]
+python = ".venv"
 python-version = "3.12"
 extra-paths = ["../saltbox-bridge-messages/", "../saltbox-sdk/"]
 

@@ -9,9 +9,8 @@ from saltbox_gateway.tmp_ws_proxy.utils import JID
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import SYSTEM_SHORT_USER, CreatedModifiedMixin, SourceMixin, UserShort
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime as TimezoneAwareDatetime
-from saltbox_sdk.utilities.helpers import format_iso8601_z, make_aware, utc_now
+from saltbox_sdk.utilities.helpers import format_iso8601_z, make_aware
 
-JOBS_MAX_TTL = 60 * 60 * 24 * 7
 JOBS_DEFAULT_TTL = 60 * 60 * 24 * 7
 
 TASKS_DEFAULTS_BATCH_SIZE = 0
@@ -79,7 +78,7 @@ class JobEditableFieldsMixin(BaseModel):
     stamp: TimezoneAwareDatetime | None = Field(default=None)
     status: JobStatus = Field(default=JobStatus.starting)
     launch_error_type: str | None = None
-    ttl: int = Field(ge=1, le=JOBS_MAX_TTL, default=JOBS_DEFAULT_TTL)
+    ttl: int = Field(ge=1, default=JOBS_DEFAULT_TTL)
 
 
 class JobComputedFieldsMixin(BaseModel): ...
@@ -139,7 +138,7 @@ class JobReturnReadOnlyFieldsMixin(SourceMixin):
 
 class JobReturnEditableFieldsMixin(BaseModel):
     status: JobReturnStatus = Field(default=JobReturnStatus.waiting)
-    ttl: int | None = Field(ge=0, le=JOBS_MAX_TTL, default=None)
+    ttl: int | None = Field(ge=0, default=None)
     retcode: int | None = None
     fun_args: list | None = None
     fun_kwarg: dict | None = None
@@ -179,18 +178,15 @@ class JobReturnNotifySchema(
 # Task-related schemas
 
 
-class TaskType(StrEnum):
-    classic = 'classic'
-    policy = 'policy'
-
-
 class TaskStatus(StrEnum):
     created = 'created'
-    wait_minions = 'wait_minions'
     running = 'running'
     stopping = 'stopping'
     stopped = 'stopped'
     finished = 'finished'
+
+
+type PolicyStatus = TaskStatus | Literal['wait_minions']
 
 
 class TaskTemplateDefaultsSchema(BaseModel):
@@ -198,7 +194,7 @@ class TaskTemplateDefaultsSchema(BaseModel):
     max_jobs_count_at_same_time: int | None = Field(title='Max jobs count at some time', ge=1, default=None)
     max_retries: int | None = Field(title='Max retries', ge=0, default=None)
     retry_delay: int | None = Field(title='Retry delay', ge=0, default=None)
-    ttl: int | None = Field(ge=0, le=JOBS_MAX_TTL, default=None)
+    ttl: int | None = Field(ge=0, default=None)
 
 
 class TaskTemplateShort(IDMixin):
@@ -212,14 +208,12 @@ class CollectionShort(IDMixin):
     title: str = Field(title='Collection title')
 
 
-class TaskStatusShort(CreatedModifiedMixin):
-    type: TaskStatus = Field(title='Status')
+class TaskStatusShort[StatusT: str](CreatedModifiedMixin):
+    type: StatusT = Field(title='Status')
     data: dict = Field(title='Status data', default_factory=dict)
 
 
 class TaskReadOnlyFieldsMixin(SourceMixin):
-    task_type: TaskType = Field(title='Task type')
-
     target_collection_id: PyObjectId = Field(title='Target ID')
     target_query: dict[str, Any] = Field(title='Target query', default={})
 
@@ -232,22 +226,19 @@ class TaskReadOnlyFieldsMixin(SourceMixin):
     user: UserShort
 
 
-class TaskRequirementResultType(StrEnum):
+class PolicyRequirementResultType(StrEnum):
     only_success = 'only_success'
     only_failed = 'only_failed'
     any = 'any'
 
 
-class TaskRequirement(BaseModel):
+class PolicyRequirement(BaseModel):
     task_id: PyObjectId = Field(title='Task ID')
-    result_type: TaskRequirementResultType = Field(title='Task result type')
+    result_type: PolicyRequirementResultType = Field(title='Task result type')
 
 
 class TaskEditableFieldsMixin(BaseModel):
     description: str = Field(title='Description', default='')
-
-    weight: int = Field(title='Weight', default=1000)
-    requirements: list[TaskRequirement] = Field(title='Requirements', default_factory=list)
 
     batch_size: int = Field(title='Batch size', ge=0, default=TASKS_DEFAULTS_BATCH_SIZE)
     max_jobs_count_at_same_time: int = Field(
@@ -256,7 +247,7 @@ class TaskEditableFieldsMixin(BaseModel):
 
     max_retries: int = Field(title='Max retries', ge=0, default=TASKS_DEFAULTS_MAX_RETRIES)
     retry_delay: int = Field(title='Retry delay', description='in seconds', ge=0, default=TASKS_DEFAULTS_RETRY_DELAY)
-    ttl_jobs: int | None = Field(title='TTL of jobs created by this task', ge=0, le=JOBS_MAX_TTL, default=None)
+    ttl_jobs: int | None = Field(title='TTL of jobs created by this task', ge=0, default=None)
     ttl_task: int | None = Field(title='TTL of the task itself', ge=0, default=None)
 
     last_sync_dt: TimezoneAwareDatetime | None = Field(title='Last sync datetime', default=None)
@@ -270,12 +261,6 @@ class TaskTargetCollectionJoinedFieldsMixin(BaseModel):
     target_collection: CollectionShort = Field(title='Target collection')
 
 
-class TaskStatusJoinedFieldsMixin(BaseModel):
-    status: TaskStatusShort = Field(
-        title='Status', default=TaskStatusShort(type=TaskStatus.created, created=utc_now(), modified=utc_now())
-    )
-
-
 class TaskStatusDataJoinedFieldsMixin(BaseModel):
     status_data: dict = Field(title='Status data', default_factory=dict)
     status_dt: TimezoneAwareDatetime | None = Field(title='Status datetime', default=None)
@@ -285,42 +270,41 @@ class TaskLastStartedJoinedFieldsMixin(BaseModel):
     last_started_dt: TimezoneAwareDatetime | None = Field(title='Last started datetime', default=None)
 
 
-class TaskJobJoinedFieldsMixin[TaskJobJoinedSchema: BaseModel](BaseModel):
-    jobs: list[TaskJobJoinedSchema] = Field(title='Jobs', default=[])
-
-
 class TaskMinionsCountAggregation(BaseModel):
     total: int = Field(title='Total number of minions', default=0)
     pending: int = Field(title='Pending minions', default=0)
     busy: int = Field(title='Busy', default=0)
-    blocked: int = Field(title='Blocked', default=0)
-    unreachable: int = Field(title='Unreachable', default=0)
     in_work: int = Field(title='In work', default=0)
     success: int = Field(title='Success', default=0)
     failed: int = Field(title='Failed', default=0)
 
 
-class TaskAggregatedFieldsMixin(BaseModel):
-    minions_count: TaskMinionsCountAggregation = Field()
-    pillars: dict[str, JsonValue] = Field(title='Pillars', default_factory=dict)
+class PolicyMinionsCountAggregation(TaskMinionsCountAggregation):
+    blocked: int = Field(title='Blocked', default=0)
+    unreachable: int = Field(title='Unreachable', default=0)
 
 
-class TaskComputedFieldsMixin(BaseModel): ...
-
-
-class TaskModel(
+class BaseTaskModel[StatusT: str, CountT: TaskMinionsCountAggregation](
     CreatedModifiedMixin,
     TaskTemplateJoinedFieldsMixin,
     TaskTargetCollectionJoinedFieldsMixin,
-    TaskStatusJoinedFieldsMixin,
     TaskStatusDataJoinedFieldsMixin,
     TaskLastStartedJoinedFieldsMixin,
-    TaskAggregatedFieldsMixin,
     TaskEditableFieldsMixin,
     TaskReadOnlyFieldsMixin,
-    TaskComputedFieldsMixin,
     IDMixin,
-): ...
+):
+    status: TaskStatusShort[StatusT] = Field(title='Status')
+    minions_count: CountT = Field()
+    pillars: dict[str, JsonValue] = Field(title='Pillars', default_factory=dict)
+
+
+class TaskModel(BaseTaskModel[TaskStatus, TaskMinionsCountAggregation]): ...
+
+
+class PolicyModel(BaseTaskModel[PolicyStatus, PolicyMinionsCountAggregation]):
+    weight: int = Field(title='Weight', default=1000)
+    requirements: list[PolicyRequirement] = Field(title='Requirements', default_factory=list)
 
 
 # Task minion
@@ -328,22 +312,21 @@ class TaskModel(
 
 class TaskMinionStatus(StrEnum):
     pending = 'pending'
-    blocked = 'blocked'
-    unreachable = 'unreachable'
     busy = 'busy'
     in_work = 'in_work'
     success = 'success'
     failed = 'failed'
 
 
+type PolicyMinionStatus = TaskMinionStatus | Literal['blocked', 'unreachable']
+
+
 class TaskMinionReadOnlyFieldsMixin(BaseModel):
-    task_id: PyObjectId = Field(title='Task ID')
+    obj_id: PyObjectId = Field(title='Object ID')
     minion_inner_id: PyObjectId = Field(title='Minion Mongo ID')
 
 
 class TaskMinionEditableFieldsMixin(BaseModel):
-    status: TaskMinionStatus = Field(title='Status', default=TaskMinionStatus.pending)
-
     start_last_dt: TimezoneAwareDatetime | None = Field(title='Last job start dt', default=None)
     finished_dt: TimezoneAwareDatetime | None = Field(title='Processing finished dt', default=None)
     check_unactive_last_job_dt: TimezoneAwareDatetime | None = Field(title='Last check unactive dt', default=None)
@@ -357,10 +340,17 @@ class TaskMinionJoinedFieldsMixin(BaseModel):
     count_runs: int = Field(title='Count runs')
 
 
-class TaskMinionModel(
+class BaseMinionModel[StatusT: str](
     TaskMinionJoinedFieldsMixin,
     CreatedModifiedMixin,
     TaskMinionReadOnlyFieldsMixin,
     TaskMinionEditableFieldsMixin,
     IDMixin,
-): ...
+):
+    status: StatusT = Field(title='Status')
+
+
+class TaskMinionModel(BaseMinionModel[TaskMinionStatus]): ...
+
+
+class PolicyMinionModel(BaseMinionModel[PolicyMinionStatus]): ...
