@@ -4,7 +4,7 @@ import json
 import re
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Annotated
 from urllib.parse import quote
 
@@ -38,6 +38,8 @@ from saltbox_sdk.fastapi_utils.dependencies import get_audit_publisher
 from saltbox_sdk.fastapi_utils.middlewares import get_audit_ctx
 from saltbox_sdk.utilities.audit import AuditEventPublisher, build_audit_event
 
+REQUEST_BODY_METHODS = {'POST', 'PUT', 'PATCH', 'DELETE'}
+
 HOP_BY_HOP_HEADERS = {
     'connection',
     'keep-alive',
@@ -50,7 +52,7 @@ HOP_BY_HOP_HEADERS = {
 }
 
 
-def _filter_headers(headers: httpx.Headers, excluded: set[str]) -> dict[str, str]:
+def _filter_headers(headers: Mapping[str, str], excluded: set[str]) -> dict[str, str]:
     return {key: value for key, value in headers.items() if key.lower() not in excluded}
 
 
@@ -80,15 +82,16 @@ def build_client_response(response: httpx.Response) -> Response:
 class ProxyService:
     def __init__(
         self,
-        request_data: ProxyRequestData,
+        request: Request,
         dao: ServiceDAO,
         balancing_factory: Callable[[str], BalancingStrategy],
         opa_client: AsyncOpaClient,
         httpx_client: httpx.AsyncClient | None = None,
         cache: BaseCache | None = None,
         audit_publisher: AuditEventPublisher | None = None,
-    ):
-        self._request_data = request_data
+    ) -> None:
+        self._request = request
+        self._request_data = self._build_request_data(request)
         self._dao = dao
         self._balancing_factory = balancing_factory
         self._httpx_client = httpx_client or httpx.AsyncClient(timeout=SETTINGS.app.proxy_request_timeout)
@@ -97,59 +100,11 @@ class ProxyService:
         self._server_timing: dict[str, float] = {}
         self._audit_publisher = audit_publisher
 
-    @classmethod
-    async def create(
-        cls,
-        request: Request,
-        dao: ServiceDAO,
-        balancing_factory: Callable[[str], BalancingStrategy],
-        opa_client: AsyncOpaClient,
-        httpx_client: httpx.AsyncClient | None = None,
-        cache: BaseCache | None = None,
-        audit_publisher: AuditEventPublisher | None = None,
-    ) -> 'ProxyService':
-        """Asynchronous factory method to create a ProxyService instance."""
-        raw_body = None
-        body = None
+    @staticmethod
+    def _build_request_data(request: Request) -> ProxyRequestData:
+        """Defer body consumption until the registered endpoint is known."""
         headers = dict(request.headers)
-
-        # Body is only sent for methods that typically include a body
-        if request.method in ['POST', 'PUT', 'PATCH', 'DELETE']:
-            raw_body = await request.body()
-            body = None
-            content_type = headers.get('content-type', '')
-            if content_type.startswith('application/json'):
-                try:
-                    body = json.loads(raw_body)
-                except Exception:
-                    body = None
-
-            elif content_type.startswith('multipart/form-data'):
-                # Handle multipart form data
-                try:
-                    form_data = await request.form()
-                    body = {
-                        'fields': {k: v for k, v in form_data.items() if not isinstance(v, UploadFile)},
-                        'files': [
-                            {'filename': file.filename, 'content_type': file.content_type, 'size': file.size}
-                            for file in form_data.values()
-                            if isinstance(file, UploadFile)
-                        ],
-                    }
-                except Exception as e:
-                    logger.error(f'Error parsing multipart form data: {e}')
-                    body = None
-            elif content_type.startswith('application/x-www-form-urlencoded'):
-                # Handle URL-encoded form data
-                try:
-                    form_data = await request.form()
-                    body = dict(form_data.items())
-                except Exception as e:
-                    logger.error(f'Error parsing URL-encoded form data: {e}')
-                    body = None
-        else:
-            raw_body = None
-            body = None
+        if request.method not in REQUEST_BODY_METHODS:
             headers.pop('content-type', None)
             headers.pop('content-length', None)
 
@@ -159,28 +114,61 @@ class ProxyService:
             vals_by_key[k].append(v)
         query_params = {k: vs[0] if len(vs) == 1 else vs for k, vs in vals_by_key.items()}
 
-        request_data = ProxyRequestData(
+        return ProxyRequestData(
             method=request.method.upper(),
             path=request.url.path.strip('/'),
             query_params=query_params,
             headers=headers,
-            body=body,
-            raw_body=raw_body,
             user=request.state.user,
         )
 
-        return cls(
-            request_data=request_data,
-            dao=dao,
-            balancing_factory=balancing_factory,
-            opa_client=opa_client,
-            httpx_client=httpx_client,
-            cache=cache,
-            audit_publisher=audit_publisher,
-        )
+    async def _prepare_request_body(self, endpoint: ServiceEndpoint) -> AsyncIterator[bytes] | None:
+        request = self._request
+        if request.method not in REQUEST_BODY_METHODS:
+            return None
+        data = self._request_data
+        if endpoint.request_body_stream:
+            # HTTPX frames the decoded ASGI chunks using Content-Length when available.
+            data.headers = _filter_headers(data.headers, HOP_BY_HOP_HEADERS | {'trailer'})
+            return request.stream()
+
+        data.raw_body = await request.body()
+        content_type = request.headers.get('content-type', '')
+        if content_type.startswith('application/json'):
+            try:
+                data.body = json.loads(data.raw_body)
+            except (ValueError, RecursionError):
+                data.body = None
+        elif content_type.startswith(('multipart/form-data', 'application/x-www-form-urlencoded')):
+            try:
+                form_data = await request.form()
+                if content_type.startswith('multipart/form-data'):
+                    data.body = {
+                        'fields': {k: v for k, v in form_data.items() if not isinstance(v, UploadFile)},
+                        'files': [
+                            {'filename': file.filename, 'content_type': file.content_type, 'size': file.size}
+                            for file in form_data.values()
+                            if isinstance(file, UploadFile)
+                        ],
+                    }
+                else:
+                    data.body = dict(form_data.items())
+            except Exception as e:
+                logger.error('Error parsing form data: %s', e)
+        return None
+
+    @staticmethod
+    def _build_service_url(instance: ServiceInstance, endpoint: ServiceEndpoint, path: str) -> str:
+        full_path = path.strip('/')
+        # Match the registered route without a redirect that would replay the upload.
+        if full_path and endpoint.request_body_stream and endpoint.path.endswith('/'):
+            full_path += '/'
+        if instance.base_route:
+            full_path = f'{instance.base_route.strip("/")}/{full_path}'
+        return f'http://{instance.host}:{instance.port}/{full_path}'
 
     async def api_proxy(self, service_name: str, path: str) -> httpx.Response:
-        endpoint = None
+        endpoint: ServiceEndpoint | None
         service = await self._get_service(service_name)
         service_instance = await self._choose_healthy_instance(service)
         if not service_instance.endpoints:
@@ -201,11 +189,6 @@ class ProxyService:
 
         if not endpoint:
             raise ServiceEndpointNotFoundException(service.name, path)
-        if service_instance.base_route:
-            full_path = f'{service_instance.base_route.strip("/")}/{path.strip("/")}'
-        else:
-            full_path = path.strip('/')
-        url = f'http://{service_instance.host}:{service_instance.port}/{full_path}'
 
         # TODO: refactor cache conditions
         if endpoint.cache_ttl > 0:
@@ -220,13 +203,14 @@ class ProxyService:
                 )
                 return cached_response
 
-        # service_response = await self._get_response_from_service(url)
-        service_response = await self._get_response_or_raise(
-            url=url,
+        body_stream = await self._prepare_request_body(endpoint)
+        await self._authorize_request(
             path=path,
             service_name=service_name,
             opa_config=endpoint.opa_config,
         )
+        url = self._build_service_url(service_instance, endpoint, path)
+        service_response = await self._get_response_from_service(url, body_stream)
 
         await self._publish_data_access_event(
             response=service_response,
@@ -305,11 +289,9 @@ class ProxyService:
         )
         await self._audit_publisher.publish(event)
 
-    async def _get_response_or_raise(
-        self, url: str, path: str, service_name: str, opa_config: OPAConfig
-    ) -> httpx.Response:
+    async def _authorize_request(self, path: str, service_name: str, opa_config: OPAConfig) -> None:
         if not opa_config.policy or opa_config.policy == 'public':
-            return await self._get_response_from_service(url)
+            return
 
         opa_response_timer_start = time.perf_counter()
         input_data = await self._prepare_input_for_opa(service_name, path, action_name=opa_config.action)
@@ -356,8 +338,6 @@ class ProxyService:
 
         opa_response_timer_end = time.perf_counter()
         self._server_timing['opa'] = round((opa_response_timer_end - opa_response_timer_start) * 1000, 2)
-
-        return await self._get_response_from_service(url)
 
     def _is_swagger_path(self, path: str, instance: ServiceInstance) -> bool:
         """Check if the path is a Swagger or OpenAPI documentation path."""
@@ -463,12 +443,14 @@ class ProxyService:
 
         return headers
 
-    async def _get_response_from_service(self, url: str) -> httpx.Response:
+    async def _get_response_from_service(self, url: str, body_stream: AsyncIterator[bytes] | None) -> httpx.Response:
         service_response_timer_start = time.perf_counter()
         headers = self._build_proxy_headers()
+        # An incoming ASGI stream cannot be replayed on retry or redirect.
+        replayable = body_stream is None
         retries = (
             SETTINGS.app.proxy_retries
-            if self._request_data.method in SETTINGS.app.proxy_retry_idempotent_methods
+            if replayable and self._request_data.method in SETTINGS.app.proxy_retry_idempotent_methods
             else 0
         )
         backoff = SETTINGS.app.proxy_retry_backoff_base
@@ -478,10 +460,10 @@ class ProxyService:
                 url,
                 headers=headers,
                 params=self._request_data.query_params,
-                content=self._request_data.raw_body,
+                content=body_stream if body_stream is not None else self._request_data.raw_body,
             )
             try:
-                response = await self._httpx_client.send(request, stream=True, follow_redirects=True)
+                response = await self._httpx_client.send(request, stream=True, follow_redirects=replayable)
             except Exception as e:
                 if attempt < retries:
                     await asyncio.sleep(backoff)
@@ -632,7 +614,7 @@ async def get_proxy_service(
     balancing_factory = balancing_strategy_factory(redis_client)
     cache = CustomRedisCache(redis_client=redis_client, namespace='gate_cache')
     opa_client = AsyncOpaClient(url=SETTINGS.app.opa_url, client=httpx_client)
-    return await ProxyService.create(
+    return ProxyService(
         request=request,
         dao=dao,
         balancing_factory=balancing_factory,
