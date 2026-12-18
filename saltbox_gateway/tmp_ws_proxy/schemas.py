@@ -178,15 +178,15 @@ class JobReturnNotifySchema(
 # Task-related schemas
 
 
-class TaskStatus(StrEnum):
+class BaseTaskStatus(StrEnum):
     created = 'created'
     running = 'running'
     stopping = 'stopping'
     stopped = 'stopped'
-    finished = 'finished'
 
 
-type PolicyStatus = TaskStatus | Literal['wait_minions']
+type TaskStatus = BaseTaskStatus | Literal['finished']
+type PolicyStatus = BaseTaskStatus | Literal['wait_minions']
 
 
 class TaskTemplateDefaultsSchema(BaseModel):
@@ -215,7 +215,6 @@ class TaskStatusShort[StatusT: str](CreatedModifiedMixin):
 
 class TaskReadOnlyFieldsMixin(SourceMixin):
     target_collection_id: PyObjectId = Field(title='Target ID')
-    target_query: dict[str, Any] = Field(title='Target query', default={})
 
     task_template_id: PyObjectId | None = Field(title='Task template id', default=None)
 
@@ -224,17 +223,6 @@ class TaskReadOnlyFieldsMixin(SourceMixin):
     kwarg: dict[str, Any] | None = Field(title='Kwarg', default=None)
 
     user: UserShort
-
-
-class PolicyRequirementResultType(StrEnum):
-    only_success = 'only_success'
-    only_failed = 'only_failed'
-    any = 'any'
-
-
-class PolicyRequirement(BaseModel):
-    task_id: PyObjectId = Field(title='Task ID')
-    result_type: PolicyRequirementResultType = Field(title='Task result type')
 
 
 class TaskEditableFieldsMixin(BaseModel):
@@ -299,12 +287,14 @@ class BaseTaskModel[StatusT: str, CountT: TaskMinionsCountAggregation](
     pillars: dict[str, JsonValue] = Field(title='Pillars', default_factory=dict)
 
 
-class TaskModel(BaseTaskModel[TaskStatus, TaskMinionsCountAggregation]): ...
+class TaskModel(BaseTaskModel[TaskStatus, TaskMinionsCountAggregation]):
+    target_query: dict[str, Any] = Field(title='Target query', default_factory=dict)
 
 
 class PolicyModel(BaseTaskModel[PolicyStatus, PolicyMinionsCountAggregation]):
     weight: int = Field(title='Weight', default=1000)
-    requirements: list[PolicyRequirement] = Field(title='Requirements', default_factory=list)
+    parent_id: PyObjectId | None = Field(title='Parent ID', default=None)
+    condition: Literal['only_success', 'any'] | None = Field(title='Condition', default=None)
 
 
 # Task minion
