@@ -36,12 +36,19 @@ def opa() -> AsyncMock:
 
 
 @pytest.fixture
+def audit_publisher() -> AsyncMock:
+    return AsyncMock()
+
+
+@pytest.fixture
 def upstream() -> FastAPI:
     return FastAPI()
 
 
 @pytest.fixture
-async def gateway(endpoint: dict, opa: AsyncMock, upstream: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+async def gateway(
+    endpoint: dict, opa: AsyncMock, upstream: FastAPI, audit_publisher: AsyncMock
+) -> AsyncIterator[httpx.AsyncClient]:
     dao = AsyncMock(spec=ServiceDAO)
     dao.get.return_value = {
         'data': {
@@ -65,6 +72,7 @@ async def gateway(endpoint: dict, opa: AsyncMock, upstream: FastAPI) -> AsyncIte
             dao=dao,
             balancing_factory=lambda _: RandomBalancingStrategy(),
             opa_client=opa,
+            audit_publisher=audit_publisher,
             httpx_client=http_client,
         )
 
@@ -94,6 +102,37 @@ async def test_skips_body_for_methods_without_uploads(
     )
 
     assert response.status_code == 204
+
+
+async def test_denied_audit_view(
+    gateway: httpx.AsyncClient, endpoint: dict, opa: AsyncMock, audit_publisher: AsyncMock
+) -> None:
+    endpoint.update(
+        path='/events/list',
+        opa_config={'policy': 'audit.events.read', 'action': 'audit.view'},
+        request_body_stream=False,
+    )
+    opa.check_access.return_value = {'allow': False}
+
+    response = await gateway.post('/api/audit/events/list', json={})
+
+    assert response.status_code == 403
+    audit_publisher.publish.assert_awaited_once()
+    event = audit_publisher.publish.await_args.args[0]
+    assert event.action == 'audit.view'
+    assert event.resource_type == 'events'
+    assert event.category == 'authorization'
+    assert event.status == 'denied'
+    assert event.severity == 'high'
+    assert event.details == {
+        'policy': 'audit.events.read',
+        'policy_action': 'audit.view',
+        'decision': 'denied',
+        'query_filter': None,
+        'filter_applied': False,
+        'http_method': 'POST',
+        'service_name': 'audit',
+    }
 
 
 @pytest.mark.parametrize('method', ['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -140,7 +179,7 @@ async def test_streams_upload_as_it_arrives(
 
 
 async def test_opa_denial_prevents_reading_and_forwarding_upload(
-    gateway: httpx.AsyncClient, upstream: FastAPI, opa: AsyncMock
+    gateway: httpx.AsyncClient, upstream: FastAPI, opa: AsyncMock, audit_publisher: AsyncMock
 ) -> None:
     opa.check_access.return_value = {'allow': False}
     body_read = False
@@ -157,6 +196,12 @@ async def test_opa_denial_prevents_reading_and_forwarding_upload(
     response = await gateway.post('/api/core/files/42', content=upload())
 
     assert response.status_code == 403
+    audit_publisher.publish.assert_awaited_once()
+    event = audit_publisher.publish.await_args.args[0]
+    assert event.action == 'upload'
+    assert event.resource_type == 'files'
+    assert event.status == 'denied'
+    assert event.severity == 'high'
     assert not body_read
     assert opa.check_access.await_args.kwargs['input']['resource']['body'] is None
 

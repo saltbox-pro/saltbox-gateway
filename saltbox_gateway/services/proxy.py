@@ -33,7 +33,7 @@ from saltbox_gateway.utils.opa_client import AsyncOpaClient
 from saltbox_gateway.utils.redis_cache import BaseCache, CustomRedisCache
 from saltbox_gateway.utils.redis_config import get_redis
 from saltbox_sdk.discovery_client.schemas import OPAConfig, ServiceEndpoint, ServiceInstance, ServiceSchema
-from saltbox_sdk.event_bus.schemas import AuditCategory, AuditResourceType, AuditStatus
+from saltbox_sdk.event_bus.schemas import AuditCategory, AuditResourceType, AuditSeverity, AuditStatus
 from saltbox_sdk.fastapi_utils.dependencies import get_audit_publisher
 from saltbox_sdk.fastapi_utils.middlewares import get_audit_ctx
 from saltbox_sdk.utilities.audit import AuditEventPublisher, build_audit_event
@@ -243,6 +243,10 @@ class ProxyService:
         else:
             qp[key] = value
 
+    @staticmethod
+    def _get_resource_type(policy: str) -> str:
+        return policy.split('.')[1] if '.' in policy else AuditResourceType.UNKNOWN
+
     async def _publish_data_access_event(
         self,
         response: httpx.Response,
@@ -312,27 +316,29 @@ class ProxyService:
                 is_partial=False,
             )
 
-        if self._audit_publisher:
-            event = build_audit_event(
-                category=AuditCategory.AUTHZ,
-                action='permission_check',
-                status=AuditStatus.SUCCESS if opa_response.get('allow', False) else AuditStatus.DENIED,
-                resource_type=AuditResourceType.API_ENDPOINTS,
-                resource_path=path,
-                details={
-                    'policy': opa_config.policy,
-                    'policy_action': opa_config.action,
-                    'decision': 'allowed' if opa_response.get('allow', False) else 'denied',
-                    'query_filter': opa_response.get('query'),
-                    'filter_applied': opa_response.get('query') is not None,
-                    'http_method': self._request_data.method,
-                    'service_name': service_name,
-                },
-            )
-            await self._audit_publisher.publish(event)
-
         if not opa_response.get('allow', False):
+            if self._audit_publisher:
+                event = build_audit_event(
+                    category=AuditCategory.AUTHZ,
+                    action=opa_config.action,
+                    status=AuditStatus.DENIED,
+                    resource_type=self._get_resource_type(opa_config.policy),
+                    resource_path=path,
+                    details={
+                        'policy': opa_config.policy,
+                        'policy_action': opa_config.action,
+                        'decision': 'denied',
+                        'query_filter': opa_response.get('query'),
+                        'filter_applied': opa_response.get('query') is not None,
+                        'http_method': self._request_data.method,
+                        'service_name': service_name,
+                    },
+                )
+                event.severity = AuditSeverity.HIGH
+                await self._audit_publisher.publish(event)
+
             raise NotEnoughPermissionsException(service_name=service_name, path=path, action=opa_config.action)
+
         if opa_response.get('query') is not None:
             self._add_query_param('opa_query', json.dumps(opa_response['query']))
 
