@@ -219,6 +219,7 @@ class ProxyService:
             endpoint_config=endpoint,
             cache_hit=False,
         )
+        await self._check_service_response(service_response)
 
         if endpoint.cache_ttl > 0:
             await service_response.aread()
@@ -257,7 +258,9 @@ class ProxyService:
     ) -> None:
         if not self._audit_publisher:
             return
-        if endpoint_config.opa_config.action == 'swagger':
+        if service_name == 'core' or endpoint_config.opa_config.action == 'swagger':
+            return
+        if service_name == 'audit' and self._request_data.method == 'GET' and path.strip('/') == 'events/schema':
             return
 
         status_code = response.status_code
@@ -265,24 +268,16 @@ class ProxyService:
             status = AuditStatus.DENIED
         elif status_code >= 400:
             status = AuditStatus.FAILURE
-        else:
+        elif response.is_success:
             status = AuditStatus.SUCCESS
-        # Temporary resource type definition with opa_config.policy like "core.collections.read" - collections
-        opa_resource_type = (
-            endpoint_config.opa_config.policy.split('.')[1]
-            if '.' in endpoint_config.opa_config.policy
-            else AuditResourceType.UNKNOWN
-        )
-        resource_type = [
-            static_type for static_type in AuditResourceType if static_type.name.lower() == opa_resource_type
-        ]
-        logger.debug(f'OPA resource type: {opa_resource_type}, matched resource type: {resource_type}')
+        else:
+            return
 
         event = build_audit_event(
             category=AuditCategory.DATA_ACCESS,
             action=endpoint_config.opa_config.action,
             status=status,
-            resource_type=resource_type[0] if resource_type else AuditResourceType.UNKNOWN,
+            resource_type=self._get_resource_type(endpoint_config.opa_config.policy),
             resource_path=path,
             details={
                 'http_method': self._request_data.method,
@@ -291,6 +286,8 @@ class ProxyService:
                 'cache_hit': cache_hit,
             },
         )
+        if status == AuditStatus.DENIED:
+            event.severity = AuditSeverity.HIGH
         await self._audit_publisher.publish(event)
 
     async def _authorize_request(self, path: str, service_name: str, opa_config: OPAConfig) -> None:
@@ -490,7 +487,10 @@ class ProxyService:
 
         service_response_timer_end = time.perf_counter()
         self._server_timing['service'] = round((service_response_timer_end - service_response_timer_start) * 1000, 2)
+        return response
 
+    @staticmethod
+    async def _check_service_response(response: httpx.Response) -> None:
         if not response.is_success:
             await response.aread()
             detail = 'Unknown error occurred while processing the request.'
@@ -503,8 +503,6 @@ class ProxyService:
                 detail=detail,
                 status_code=response.status_code,
             )
-
-        return response
 
     async def proxy_static_file(self, service_name: str, path: str) -> httpx.Response:
         service = await self._get_service(service_name)

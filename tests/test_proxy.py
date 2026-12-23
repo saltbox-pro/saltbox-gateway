@@ -86,7 +86,7 @@ async def gateway(
 
 @pytest.mark.parametrize('method', ['GET', 'OPTIONS'])
 async def test_skips_body_for_methods_without_uploads(
-    gateway: httpx.AsyncClient, endpoint: dict, upstream: FastAPI, method: str
+    gateway: httpx.AsyncClient, endpoint: dict, upstream: FastAPI, method: str, audit_publisher: AsyncMock
 ) -> None:
     endpoint['method'] = method
 
@@ -102,6 +102,41 @@ async def test_skips_body_for_methods_without_uploads(
     )
 
     assert response.status_code == 204
+    audit_publisher.publish.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ('method', 'path', 'action', 'expected'),
+    [('GET', '/events/schema', 'get_schema', []), ('POST', '/events/list', 'audit.view', [('audit.view', 'events')])],
+)
+async def test_audit_log_access(
+    gateway: httpx.AsyncClient,
+    endpoint: dict,
+    upstream: FastAPI,
+    opa: AsyncMock,
+    audit_publisher: AsyncMock,
+    method: str,
+    path: str,
+    action: str,
+    expected: list[tuple[str, str]],
+) -> None:
+    endpoint.update(
+        method=method,
+        path=path,
+        opa_config={'policy': 'audit.events.read', 'action': action},
+        request_body_stream=False,
+    )
+
+    @upstream.api_route(path, methods=[method])
+    async def read() -> list:
+        return []
+
+    response = await gateway.request(method, f'/api/audit{path}')
+
+    assert response.status_code == 200
+    opa.check_access.assert_awaited_once()
+    events = [call.args[0] for call in audit_publisher.publish.await_args_list]
+    assert [(event.action, event.resource_type) for event in events] == expected
 
 
 async def test_denied_audit_view(
@@ -133,6 +168,43 @@ async def test_denied_audit_view(
         'http_method': 'POST',
         'service_name': 'audit',
     }
+
+
+@pytest.mark.parametrize(
+    ('code', 'status'), [(200, 'success'), (401, 'denied'), (403, 'denied'), (500, 'failure'), (307, None)]
+)
+async def test_service_response_audit(
+    gateway: httpx.AsyncClient,
+    endpoint: dict,
+    upstream: FastAPI,
+    audit_publisher: AsyncMock,
+    code: int,
+    status: str | None,
+) -> None:
+    endpoint['opa_config'] = {'policy': 'inventory.files', 'action': 'upload'}
+
+    @upstream.post('/files/42')
+    async def upload(response: Response) -> dict:
+        response.status_code = code
+        return {'detail': 'Service response'}
+
+    response = await gateway.post('/api/inventory/files/42')
+
+    assert response.status_code == code
+    assert response.json()['detail'] == 'Service response'
+    if status is None:
+        audit_publisher.publish.assert_not_awaited()
+        return
+
+    audit_publisher.publish.assert_awaited_once()
+    event = audit_publisher.publish.await_args.args[0]
+    assert event.category == 'data_access'
+    assert event.action == 'upload'
+    assert event.resource_type == 'files'
+    assert event.status == status
+    if status == 'denied':
+        assert event.severity == 'high'
+    assert event.details['status_code'] == code
 
 
 @pytest.mark.parametrize('method', ['POST', 'PUT', 'PATCH', 'DELETE'])
